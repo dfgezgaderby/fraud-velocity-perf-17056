@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "task_id": "fraud_velocity_perf_17056",
+  "description": "Coupled performance and capacity engineering DAG across checkout fraud baseline seeding (m1), batched indexed velocity CTE (m2), bounded single-flight TTL LRU cache with blacklist invalidation (m3), and async micro-batch audit persistence plus priority load-shedding (m4).",
+  "milestones": [
+    {
+      "id": "m1",
+      "title": "Slow Baseline, Schema & Deterministic Seed=417056 (12,000 Events)",
+      "depends_on": [],
+      "checkpoint_dir": "checkpoints/m1",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "Seed=417056 deterministically produces 60 merchants, 12,000 checkout_events, and 250 card_blacklist rows with invariant SHA-256",
+        "Baseline exhibits unindexed N+1 velocity scans (6 SQL queries per score) and unbounded cache while preserving exact deterministic risk scoring"
+      ]
+    },
+    {
+      "id": "m2",
+      "title": "Pooled Connections, Composite Index & Single Batched Velocity CTE",
+      "depends_on": ["m1"],
+      "checkpoint_dir": "checkpoints/m2",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "Composite index (merchant_id, card_hash, event_ts DESC) eliminates Seq Scan in EXPLAIN (ANALYZE, FORMAT JSON)",
+        "Velocity aggregation executes in 1 batched SQL query per score with concurrent p95 < 35 ms and live DB accuracy"
+      ]
+    },
+    {
+      "id": "m3",
+      "title": "Bounded TTL LRU Feature Cache, Single-Flight Coalescing & Blacklist Invalidation",
+      "depends_on": ["m1", "m2"],
+      "checkpoint_dir": "checkpoints/m3",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "Bounded TTL LRU keeps total_entries <= max_entries and RSS < 256 MB under 16-worker high-cardinality bursts",
+        "Single-flight coalesces concurrent cold misses to 1 DB fetch while POST/DELETE /api/v1/blacklist immediately invalidates cached status"
+      ]
+    },
+    {
+      "id": "m4",
+      "title": "Async Micro-Batch Audit Persistence, Priority Load-Shedding & 100% Golden Parity",
+      "depends_on": ["m2", "m3"],
+      "checkpoint_dir": "checkpoints/m4",
+      "checkpoint_script": "verify.sh",
+      "invariants": [
+        "Async micro-batch executemany lifts audit throughput >= 4x with 0 dropped rows on graceful shutdown",
+        "Priority load guard sheds excess <$500 requests with HTTP 503 while admitting >=$500 orders at 100% golden score parity"
+      ]
+    }
+  ]
+}

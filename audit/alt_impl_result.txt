@@ -1,0 +1,29 @@
+ Container ch17056-db-1 Running 
+ Container ch17056-db-1 Waiting 
+ Container ch17056-db-1 Healthy 
+ Container ch17056-grader-run-a076c0ae6120 Creating 
+ Container ch17056-grader-run-a076c0ae6120 Created 
+patching file environment/app/audit_writer.py
+patching file environment/app/db.py
+patching file environment/app/feature_cache.py
+patching file environment/app/load_guard.py
+patching file environment/app/velocity_repo.py
+patching file environment/db/schema.sql
+Applied alt_impl.patch cleanly to /tmp/alt_eval
+All checks passed!
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0 -- /usr/local/bin/python3.12
+cachedir: /tmp/pytest_cache
+rootdir: /tests
+plugins: anyio-4.16.0
+collecting ... collected 7 items
+
+../tests/test_outputs.py::test_m1_seed_determinism_and_scoring_rules PASSED [ 14%]
+../tests/test_outputs.py::test_m2_explain_index_scan_single_query_and_live_db PASSED [ 28%]
+../tests/test_outputs.py::test_m3_bounded_lru_ttl_singleflight_and_rss PASSED [ 42%]
+../tests/test_outputs.py::test_m3_blacklist_invalidation_freshness PASSED [ 57%]
+../tests/test_outputs.py::test_m4_end_to_end_latency_p95_under_35ms PASSED [ 71%]
+../tests/test_outputs.py::test_m4_async_audit_batching_throughput_and_zero_drops PASSED [ 85%]
+../tests/test_outputs.py::test_m4_priority_load_shedding_and_golden_parity PASSED [100%]
+
+============================== 7 passed in 24.77s ==============================

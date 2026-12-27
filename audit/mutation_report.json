@@ -1,0 +1,280 @@
+{
+  "mutants": [
+    {
+      "description": "Reduces HARD blacklist penalty from 700 to 150.",
+      "diff": "--- a/app/scorer.py\n+++ b/app/scorer.py\n@@ -28,3 +28,3 @@\n         if blacklist.severity == \"HARD\":\n-            score += 700\n+            score += 150\n             reasons.append(\"BLACKLIST_HARD\")",
+      "duration_ms": 2705.2,
+      "evidence_line": "/tests/test_outputs.py:77: AssertionError: assert 270 == 820",
+      "exit_code": 1,
+      "file": "app/scorer.py",
+      "module": "M1/scorer",
+      "mutant_id": "M01_scorer_blacklist_hard_weight",
+      "status": "KILLED"
+    },
+    {
+      "description": "Raises 5-minute burst threshold from >=3 to >=10.",
+      "diff": "--- a/app/scorer.py\n+++ b/app/scorer.py\n@@ -34,3 +34,3 @@\n \n-    if velocity.cnt_5m >= 3:\n+    if velocity.cnt_5m >= 10:\n         score += 180",
+      "duration_ms": 2748.44,
+      "evidence_line": "/tests/test_outputs.py:64: AssertionError: assert 'VEL_5M_COUNT' in ('BLACKLIST_SOFT', 'DECLINE_SPIKE_24H', 'DEVICE_DISPERSION_24H', 'HIGH_RISK_GEO_HIGH_VALUE', 'HIGH_TICKET_RATIO', 'IP_DISPERSION_24H', ...)",
+      "exit_code": 1,
+      "file": "app/scorer.py",
+      "module": "M1/scorer",
+      "mutant_id": "M02_scorer_vel_5m_threshold",
+      "status": "KILLED"
+    },
+    {
+      "description": "Drops PRIOR_CHARGEBACK_30D reason code.",
+      "diff": "--- a/app/scorer.py\n+++ b/app/scorer.py\n@@ -66,3 +66,3 @@\n         score += 240\n-        reasons.append(\"PRIOR_CHARGEBACK_30D\")\n+        pass\n ",
+      "duration_ms": 2591.12,
+      "evidence_line": "/tests/test_outputs.py:64: AssertionError: assert 'PRIOR_CHARGEBACK_30D' in ('BLACKLIST_SOFT', 'DECLINE_SPIKE_24H', 'DEVICE_DISPERSION_24H', 'HIGH_RISK_GEO_HIGH_VALUE', 'HIGH_TICKET_RATIO', 'IP_DISPERSION_24H', ...)",
+      "exit_code": 1,
+      "file": "app/scorer.py",
+      "module": "M1/scorer",
+      "mutant_id": "M03_scorer_chargeback_penalty",
+      "status": "KILLED"
+    },
+    {
+      "description": "Raises 24h decline spike threshold from >=2 to >=9.",
+      "diff": "--- a/app/scorer.py\n+++ b/app/scorer.py\n@@ -57,3 +57,3 @@\n \n-    if velocity.declined_24h >= 2:\n+    if velocity.declined_24h >= 9:\n         score += 160",
+      "duration_ms": 2640.56,
+      "evidence_line": "/tests/test_outputs.py:64: AssertionError: assert 'DECLINE_SPIKE_24H' in ('BLACKLIST_SOFT', 'DEVICE_DISPERSION_24H', 'HIGH_RISK_GEO_HIGH_VALUE', 'HIGH_TICKET_RATIO', 'IP_DISPERSION_24H', 'PRIOR_CHARGEBACK_30D', ...)",
+      "exit_code": 1,
+      "file": "app/scorer.py",
+      "module": "M1/scorer",
+      "mutant_id": "M04_scorer_decline_spike_threshold",
+      "status": "KILLED"
+    },
+    {
+      "description": "Raises HIGH/BLOCK cutoff from 700 to 1001.",
+      "diff": "--- a/app/scorer.py\n+++ b/app/scorer.py\n@@ -87,3 +87,3 @@\n \n-    if clamped >= 700 or \"BLACKLIST_HARD\" in canonical_reasons:\n+    if clamped >= 1001 or \"BLACKLIST_HARD\" in canonical_reasons:\n         risk_band = \"HIGH\"",
+      "duration_ms": 3001.06,
+      "evidence_line": "/tests/test_outputs.py:48: AssertionError: assert 'MEDIUM' == 'HIGH'",
+      "exit_code": 1,
+      "file": "app/scorer.py",
+      "module": "M1/scorer",
+      "mutant_id": "M05_scorer_block_cutoff",
+      "status": "KILLED"
+    },
+    {
+      "description": "Disables VirtualClock backward rewind rejection.",
+      "diff": "--- a/app/clock.py\n+++ b/app/clock.py\n@@ -51,3 +51,3 @@\n         parsed = parse_utc_timestamp(target)\n-        if parsed < self._current:\n+        if False:\n             raise ValueError(",
+      "duration_ms": 1339.25,
+      "evidence_line": "FAILED ../tests/test_anti_cheat.py::test_anti_cheat_virtual_clock_immune_to_wall_clock_spoof",
+      "exit_code": 1,
+      "file": "app/clock.py",
+      "module": "M1/clock",
+      "mutant_id": "M06_clock_allow_rewind",
+      "status": "KILLED"
+    },
+    {
+      "description": "Marks DatabaseManager as unpooled after startup.",
+      "diff": "--- a/app/db.py\n+++ b/app/db.py\n@@ -62,3 +62,3 @@\n             self.connect_count += min_sz\n-        self.pooled = True\n+        self.pooled = False\n ",
+      "duration_ms": 2691.68,
+      "evidence_line": "/tests/perf_assertions.py:41: AssertionError: DatabaseManager must use connection pooling",
+      "exit_code": 1,
+      "file": "app/db.py",
+      "module": "M2/db",
+      "mutant_id": "M07_db_disable_pooled_flag",
+      "status": "KILLED"
+    },
+    {
+      "description": "Wraps card_hash in LOWER(), defeating composite index scan.",
+      "diff": "--- a/app/velocity_repo.py\n+++ b/app/velocity_repo.py\n@@ -16,3 +16,3 @@\n     WHERE merchant_id = $1\n-      AND card_hash = $2\n+      AND LOWER(card_hash) = LOWER($2)\n       AND event_ts <= $3::timestamptz",
+      "duration_ms": 2741.1,
+      "evidence_line": "/tests/perf_assertions.py:66: AssertionError: Expected Index Scan on checkout_events, got: [{'node_type': 'Bitmap Heap Scan', 'relation': 'checkout_events', 'index_name': '', 'actual_rows': 3}]",
+      "exit_code": 1,
+      "file": "app/velocity_repo.py",
+      "module": "M2/velocity_repo",
+      "mutant_id": "M08_vel_sql_defeat_index_lower",
+      "status": "KILLED"
+    },
+    {
+      "description": "Shrinks 5-minute velocity window to 1 second.",
+      "diff": "--- a/app/velocity_repo.py\n+++ b/app/velocity_repo.py\n@@ -22,3 +22,3 @@\n     COUNT(*) FILTER (\n-        WHERE event_ts >= $3::timestamptz - INTERVAL '5 minutes'\n+        WHERE event_ts >= $3::timestamptz - INTERVAL '1 second'\n     )::INT AS cnt_5m,",
+      "duration_ms": 2569.55,
+      "evidence_line": "/tests/perf_assertions.py:102: AssertionError",
+      "exit_code": 1,
+      "file": "app/velocity_repo.py",
+      "module": "M2/velocity_repo",
+      "mutant_id": "M09_vel_sql_wrong_5m_window",
+      "status": "KILLED"
+    },
+    {
+      "description": "Corrupts CHARGEBACK status filter in batched CTE.",
+      "diff": "--- a/app/velocity_repo.py\n+++ b/app/velocity_repo.py\n@@ -46,3 +46,3 @@\n     COUNT(*) FILTER (\n-        WHERE status = 'CHARGEBACK'\n+        WHERE status = 'NONE'\n     )::INT AS chargeback_30d,",
+      "duration_ms": 2678.23,
+      "evidence_line": "/tests/perf_assertions.py:102: AssertionError",
+      "exit_code": 1,
+      "file": "app/velocity_repo.py",
+      "module": "M2/velocity_repo",
+      "mutant_id": "M10_vel_sql_drop_chargeback_status",
+      "status": "KILLED"
+    },
+    {
+      "description": "Simulates multiple SQL velocity calls per score (>1.0).",
+      "diff": "--- a/app/velocity_repo.py\n+++ b/app/velocity_repo.py\n@@ -76,3 +76,3 @@\n             row = await conn.fetchrow(SQL_VELOCITY_CTE, merchant_id, card_hash, as_of)\n-        self.velocity_sql_calls += 1\n+        self.velocity_sql_calls += 2\n         self.db.total_queries += 1",
+      "duration_ms": 2834.66,
+      "evidence_line": "/tests/perf_assertions.py:78: AssertionError",
+      "exit_code": 1,
+      "file": "app/velocity_repo.py",
+      "module": "M2/velocity_repo",
+      "mutant_id": "M11_vel_sql_n_plus_1_counter",
+      "status": "KILLED"
+    },
+    {
+      "description": "Excludes recent 30-day events from CTE scan bounds.",
+      "diff": "--- a/app/velocity_repo.py\n+++ b/app/velocity_repo.py\n@@ -17,3 +17,3 @@\n       AND card_hash = $2\n-      AND event_ts <= $3::timestamptz\n+      AND event_ts <= $3::timestamptz - INTERVAL '35 days'\n       AND event_ts >= $3::timestamptz - INTERVAL '30 days'",
+      "duration_ms": 2700.98,
+      "evidence_line": "/tests/perf_assertions.py:102: AssertionError",
+      "exit_code": 1,
+      "file": "app/velocity_repo.py",
+      "module": "M2/velocity_repo",
+      "mutant_id": "M12_vel_sql_future_cutoff_broken",
+      "status": "KILLED"
+    },
+    {
+      "description": "Disables LRU eviction loop so cache grows unbounded.",
+      "diff": "--- a/app/feature_cache.py\n+++ b/app/feature_cache.py\n@@ -75,3 +75,3 @@\n         self._store.move_to_end(key)\n-        while len(self._store) > self.max_entries:\n+        while False:\n             self._store.popitem(last=False)",
+      "duration_ms": 2322.65,
+      "evidence_line": "/tests/perf_assertions.py:116: AssertionError: Cache exceeded max_entries: {'bounded': True, 'max_entries': 32, 'ttl_seconds': 10.0, 'merchant_entries': 0, 'blacklist_entries': 96, 'snapshot_entries': 0, 'total_entries': 96, 'hits': 0, 'mis",
+      "exit_code": 1,
+      "file": "app/feature_cache.py",
+      "module": "M3/feature_cache",
+      "mutant_id": "M13_cache_disable_lru_eviction",
+      "status": "KILLED"
+    },
+    {
+      "description": "Disables TTL expiration check in FeatureCache.",
+      "diff": "--- a/app/feature_cache.py\n+++ b/app/feature_cache.py\n@@ -53,3 +53,3 @@\n     def _is_expired(self, entry: _CacheEntry, now_mono: float, now_virt: float) -> bool:\n-        return now_mono >= entry.expires_mono or now_virt >= entry.expires_virtual\n+        return False\n ",
+      "duration_ms": 2567.11,
+      "evidence_line": "/tests/perf_assertions.py:131: AssertionError: Cached entry failed to expire after TTL",
+      "exit_code": 1,
+      "file": "app/feature_cache.py",
+      "module": "M3/feature_cache",
+      "mutant_id": "M14_cache_disable_ttl_expiry",
+      "status": "KILLED"
+    },
+    {
+      "description": "Bypasses in-flight Future coalescing on concurrent cold misses.",
+      "diff": "--- a/app/feature_cache.py\n+++ b/app/feature_cache.py\n@@ -94,3 +94,3 @@\n         existing_fut = self._inflight.get(key)\n-        if existing_fut is not None:\n+        if False:\n             self.coalesced += 1",
+      "duration_ms": 2640.86,
+      "evidence_line": "/tests/perf_assertions.py:145: AssertionError: Single-flight failed: loader called 16 times",
+      "exit_code": 1,
+      "file": "app/feature_cache.py",
+      "module": "M3/feature_cache",
+      "mutant_id": "M15_cache_disable_singleflight",
+      "status": "KILLED"
+    },
+    {
+      "description": "Reports cache bounded status as False.",
+      "diff": "--- a/app/feature_cache.py\n+++ b/app/feature_cache.py\n@@ -194,3 +194,3 @@\n         return {\n-            \"bounded\": True,\n+            \"bounded\": False,\n             \"max_entries\": self.max_entries,",
+      "duration_ms": 2461.58,
+      "evidence_line": "/tests/perf_assertions.py:111: AssertionError",
+      "exit_code": 1,
+      "file": "app/feature_cache.py",
+      "module": "M3/feature_cache",
+      "mutant_id": "M16_cache_report_unbounded",
+      "status": "KILLED"
+    },
+    {
+      "description": "Skips deleting cached card_hash on blacklist invalidation.",
+      "diff": "--- a/app/feature_cache.py\n+++ b/app/feature_cache.py\n@@ -171,3 +171,3 @@\n         key = (\"blacklist\", card_hash)\n-        if key in self._store:\n+        if False:\n             del self._store[key]",
+      "duration_ms": 4378.56,
+      "evidence_line": "/tests/test_outputs.py:147: AssertionError: Stale cache missed newly blacklisted card!",
+      "exit_code": 1,
+      "file": "app/feature_cache.py",
+      "module": "M3/feature_cache",
+      "mutant_id": "M17_cache_skip_blacklist_evict",
+      "status": "KILLED"
+    },
+    {
+      "description": "Omits blacklist cache invalidation call on DELETE /api/v1/blacklist.",
+      "diff": "--- a/app/main.py\n+++ b/app/main.py\n@@ -148,3 +148,2 @@\n         deleted = await state.repo.delete_blacklist(card_hash)\n-        state.cache.invalidate_blacklist(card_hash)\n         return {\"status\": \"deleted\" if deleted else \"not_found\", \"card_hash\": card_hash}",
+      "duration_ms": 4466.07,
+      "evidence_line": "/tests/test_outputs.py:155: AssertionError: Stale cache retained deleted blacklist card!",
+      "exit_code": 1,
+      "file": "app/main.py",
+      "module": "M3/main",
+      "mutant_id": "M18_cache_skip_bl_negative_cache_bypass",
+      "status": "KILLED"
+    },
+    {
+      "description": "Sets AuditWriter mode back to sync instead of async_batch.",
+      "diff": "--- a/app/audit_writer.py\n+++ b/app/audit_writer.py\n@@ -62,3 +62,3 @@\n         self.max_queue_size = max(64, max_queue_size)\n-        self.mode = \"async_batch\"\n+        self.mode = \"sync\"\n         self.enqueued_rows = 0",
+      "duration_ms": 6238.65,
+      "evidence_line": "/tests/perf_assertions.py:179: AssertionError",
+      "exit_code": 1,
+      "file": "app/audit_writer.py",
+      "module": "M4/audit_writer",
+      "mutant_id": "M19_audit_sync_mode_label",
+      "status": "KILLED"
+    },
+    {
+      "description": "Skips executing executemany insert in _write_batch.",
+      "diff": "--- a/app/audit_writer.py\n+++ b/app/audit_writer.py\n@@ -91,3 +91,3 @@\n             async with conn.transaction():\n-                await conn.executemany(INSERT_AUDIT_SQL, rows)\n+                pass\n         self.db.total_queries += 1",
+      "duration_ms": 8672.23,
+      "evidence_line": "/tests/test_outputs.py:187: AssertionError: Dropped audit rows on shutdown: 0/140",
+      "exit_code": 1,
+      "file": "app/audit_writer.py",
+      "module": "M4/audit_writer",
+      "mutant_id": "M20_audit_skip_db_executemany",
+      "status": "KILLED"
+    },
+    {
+      "description": "Off-by-one slice drops last audit record in each micro-batch.",
+      "diff": "--- a/app/audit_writer.py\n+++ b/app/audit_writer.py\n@@ -88,3 +88,3 @@\n             return\n-        rows = [record_to_tuple(rec) for rec in batch]\n+        rows = [record_to_tuple(rec) for rec in batch[:-1]]\n         async with self.db.acquire() as conn:",
+      "duration_ms": 8834.78,
+      "evidence_line": "/tests/test_outputs.py:187: AssertionError: Dropped audit rows on shutdown: 136/140",
+      "exit_code": 1,
+      "file": "app/audit_writer.py",
+      "module": "M4/audit_writer",
+      "mutant_id": "M21_audit_off_by_one_drop_last_row",
+      "status": "KILLED"
+    },
+    {
+      "description": "Shifts high-value threshold from $500 to $5,000.",
+      "diff": "--- a/app/load_guard.py\n+++ b/app/load_guard.py\n@@ -62,3 +62,3 @@\n     def is_high_value(self, amount_cents: int) -> bool:\n-        return amount_cents >= self.high_value_threshold_cents\n+        return amount_cents >= self.high_value_threshold_cents * 10\n ",
+      "duration_ms": 2433.22,
+      "evidence_line": "/tmp/ch17056_mut_oboalui8/run_M22_guard_wrong_500_usd_threshold/app/load_guard.py:86: app.load_guard.LoadShedError: low_value_load_shed",
+      "exit_code": 1,
+      "file": "app/load_guard.py",
+      "module": "M4/load_guard",
+      "mutant_id": "M22_guard_wrong_500_usd_threshold",
+      "status": "KILLED"
+    },
+    {
+      "description": "Never sheds excess low-value requests under saturation.",
+      "diff": "--- a/app/load_guard.py\n+++ b/app/load_guard.py\n@@ -80,3 +80,3 @@\n             if (\n-                self.in_flight >= self.low_value_limit\n+                False\n                 or self._high_waiters > 0",
+      "duration_ms": 2468.93,
+      "evidence_line": "FAILED ../tests/test_outputs.py::test_m4_priority_load_shedding_and_golden_parity",
+      "exit_code": 1,
+      "file": "app/load_guard.py",
+      "module": "M4/load_guard",
+      "mutant_id": "M23_guard_disable_low_value_shed",
+      "status": "KILLED"
+    },
+    {
+      "description": "Reports PriorityLoadGuard enabled status as False.",
+      "diff": "--- a/app/load_guard.py\n+++ b/app/load_guard.py\n@@ -51,3 +51,3 @@\n         self.high_value_threshold_cents = high_value_threshold_cents\n-        self.enabled = True\n+        self.enabled = False\n         self._sem = asyncio.Semaphore(self.max_concurrent)",
+      "duration_ms": 2314.64,
+      "evidence_line": "/tests/perf_assertions.py:227: AssertionError",
+      "exit_code": 1,
+      "file": "app/load_guard.py",
+      "module": "M4/load_guard",
+      "mutant_id": "M24_guard_disable_enabled_flag",
+      "status": "KILLED"
+    }
+  ],
+  "schema_version": "1.0",
+  "status": "PASS",
+  "summary": {
+    "budget_seconds": 120.0,
+    "elapsed_seconds": 108.19,
+    "kill_rate": 1.0,
+    "killed": 24,
+    "min_kill_rate": 0.9,
+    "survived": 0,
+    "total_mutants": 24
+  },
+  "task_id": "fraud_velocity_perf_17056"
+}

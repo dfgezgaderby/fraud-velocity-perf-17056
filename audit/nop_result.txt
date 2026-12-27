@@ -1,0 +1,186 @@
+ Container ch17056-db-1 Running 
+ Container ch17056-db-1 Waiting 
+ Container ch17056-db-1 Healthy 
+ Container ch17056-grader-run-30836ef91a92 Creating 
+ Container ch17056-grader-run-30836ef91a92 Created 
+============================= test session starts ==============================
+platform linux -- Python 3.12.16, pytest-8.3.4, pluggy-1.7.0 -- /usr/local/bin/python3.12
+cachedir: /tmp/pytest_cache
+rootdir: /tests
+plugins: anyio-4.16.0
+collecting ... collected 7 items
+
+../tests/test_outputs.py::test_m1_seed_determinism_and_scoring_rules PASSED [ 14%]
+../tests/test_outputs.py::test_m2_explain_index_scan_single_query_and_live_db FAILED [ 28%]
+../tests/test_outputs.py::test_m3_bounded_lru_ttl_singleflight_and_rss FAILED [ 42%]
+../tests/test_outputs.py::test_m3_blacklist_invalidation_freshness PASSED [ 57%]
+../tests/test_outputs.py::test_m4_end_to_end_latency_p95_under_35ms FAILED [ 71%]
+../tests/test_outputs.py::test_m4_async_audit_batching_throughput_and_zero_drops FAILED [ 85%]
+../tests/test_outputs.py::test_m4_priority_load_shedding_and_golden_parity FAILED [100%]
+
+=================================== FAILURES ===================================
+_____________ test_m2_explain_index_scan_single_query_and_live_db ______________
+
+seeded_db = {'blacklisted_cards': 250, 'checkout_events': 12000, 'dataset_sha256': 'a5cd742a79d1cac85e1fada9e193e57064e50b2236d8347d5a28ca864e7c0ca6', 'merchants': 60, ...}
+
+    def test_m2_explain_index_scan_single_query_and_live_db(seeded_db: dict[str, Any]) -> None:
+        """M2: Composite index scan (no Seq Scan), 1 SQL per score, pooled DB, live velocity."""
+        _ = seeded_db
+>       asyncio.run(assert_m2_index_plan_and_live_db(get_dsn()))
+
+/tests/test_outputs.py:85: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.12/asyncio/runners.py:195: in run
+    return runner.run(main)
+/usr/local/lib/python3.12/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+/usr/local/lib/python3.12/asyncio/base_events.py:691: in run_until_complete
+    return future.result()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+dsn = 'postgresql://fraud:fraud_offline_dev@db:5432/fraud_lab'
+
+    async def assert_m2_index_plan_and_live_db(dsn: str) -> None:
+        """Verify connection pool, composite index, EXPLAIN Index Scan, <=1 SQL, and live DB."""
+        db = DatabaseManager(dsn)
+        repo = VelocityRepository(db)
+        await db.start()
+        try:
+>           assert db.pooled is True, "DatabaseManager must use connection pooling"
+E           AssertionError: DatabaseManager must use connection pooling
+
+/tests/perf_assertions.py:41: AssertionError
+_________________ test_m3_bounded_lru_ttl_singleflight_and_rss _________________
+
+seeded_db = {'blacklisted_cards': 250, 'checkout_events': 12000, 'dataset_sha256': 'a5cd742a79d1cac85e1fada9e193e57064e50b2236d8347d5a28ca864e7c0ca6', 'merchants': 60, ...}
+
+    def test_m3_bounded_lru_ttl_singleflight_and_rss(seeded_db: dict[str, Any]) -> None:
+        """M3: Bounded TTL LRU, single-flight coalescing, and RSS < 256 MB under 16-worker burst."""
+        _ = seeded_db
+>       asyncio.run(assert_m3_cache_invariants())
+
+/tests/test_outputs.py:91: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.12/asyncio/runners.py:195: in run
+    return runner.run(main)
+/usr/local/lib/python3.12/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+/usr/local/lib/python3.12/asyncio/base_events.py:691: in run_until_complete
+    return future.result()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    async def assert_m3_cache_invariants() -> None:
+        """Verify bounded LRU eviction, VirtualClock TTL expiration, and 16-way single-flight."""
+        clock = VirtualClock("2026-05-01T12:00:00+00:00")
+        cache = FeatureCache(clock, max_entries=32, ttl_seconds=10.0)
+>       assert cache.stats()["bounded"] is True
+E       AssertionError
+
+/tests/perf_assertions.py:111: AssertionError
+__________________ test_m4_end_to_end_latency_p95_under_35ms ___________________
+
+seeded_db = {'blacklisted_cards': 250, 'checkout_events': 12000, 'dataset_sha256': 'a5cd742a79d1cac85e1fada9e193e57064e50b2236d8347d5a28ca864e7c0ca6', 'merchants': 60, ...}
+
+    def test_m4_end_to_end_latency_p95_under_35ms(seeded_db: dict[str, Any]) -> None:
+        """M4: End-to-end concurrent POST /api/v1/score achieves p95 < 35 ms over 12,000 events."""
+        _ = seeded_db
+        with live_server({"LOAD_GUARD_MAX_CONCURRENT": "32", "LOAD_GUARD_LOW_LIMIT": "32"}) as (url, _):
+            warmup = build_score_payloads(60, seed=SEED + 1, prefix="warm")
+            run_benchmark(url, warmup, workers=4, timeout=10.0)
+            payloads = build_score_payloads(160, seed=SEED + 2, prefix="lat")
+            report = run_benchmark(url, payloads, workers=4, timeout=10.0)
+    
+        assert report["errors"] == 0, f"HTTP errors during latency bench: {report}"
+        assert report["ok_200"] == 160
+>       assert report["metrics"]["repo"]["avg_velocity_sql_per_score"] <= 1.0
+E       assert 6.0 <= 1.0
+
+/tests/test_outputs.py:170: AssertionError
+____________ test_m4_async_audit_batching_throughput_and_zero_drops ____________
+
+seeded_db = {'blacklisted_cards': 250, 'checkout_events': 12000, 'dataset_sha256': 'a5cd742a79d1cac85e1fada9e193e57064e50b2236d8347d5a28ca864e7c0ca6', 'merchants': 60, ...}
+
+    def test_m4_async_audit_batching_throughput_and_zero_drops(seeded_db: dict[str, Any]) -> None:
+        """M4: Async micro-batch audit writes lift throughput >= 4x with 0 dropped rows on shutdown."""
+        _ = seeded_db
+>       asyncio.run(assert_m4_audit_throughput_lift(get_dsn(), n_rows=100))
+
+/tests/test_outputs.py:177: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.12/asyncio/runners.py:195: in run
+    return runner.run(main)
+/usr/local/lib/python3.12/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+/usr/local/lib/python3.12/asyncio/base_events.py:691: in run_until_complete
+    return future.result()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+dsn = 'postgresql://fraud:fraud_offline_dev@db:5432/fraud_lab', n_rows = 100
+
+    async def assert_m4_audit_throughput_lift(dsn: str, n_rows: int = 160) -> float:
+        """Verify async micro-batch AuditWriter achieves >=4x lift over sync commits with 0 drops."""
+        t0 = time.perf_counter()
+        for i in range(n_rows):
+            conn = await asyncpg.connect(dsn)
+            try:
+                async with conn.transaction():
+                    await conn.execute("SET LOCAL synchronous_commit = on")
+                    await conn.execute(
+                        SYNC_AUDIT_SQL,
+                        f"sync-ref-{i}",
+                        "MCH-0001",
+                        f"card_s_{i}",
+                        5000,
+                        100,
+                        "LOW",
+                        "APPROVE",
+                        "",
+                        1.0,
+                        BASE_CLOCK,
+                    )
+            finally:
+                await conn.close()
+        sync_s = time.perf_counter() - t0
+    
+        db = DatabaseManager(dsn)
+        writer = AuditWriter(db, batch_size=64, flush_interval_s=0.015)
+        await db.start()
+        await writer.start()
+        try:
+>           assert writer.stats()["mode"] == "async_batch"
+E           AssertionError
+
+/tests/perf_assertions.py:179: AssertionError
+_______________ test_m4_priority_load_shedding_and_golden_parity _______________
+
+seeded_db = {'blacklisted_cards': 250, 'checkout_events': 12000, 'dataset_sha256': 'a5cd742a79d1cac85e1fada9e193e57064e50b2236d8347d5a28ca864e7c0ca6', 'merchants': 60, ...}
+
+    def test_m4_priority_load_shedding_and_golden_parity(seeded_db: dict[str, Any]) -> None:
+        """M4: Sheds <$500 excess with HTTP 503 while admitting >=$500 with 100% golden parity."""
+        _ = seeded_db
+>       asyncio.run(assert_priority_guard_unit())
+
+/tests/test_outputs.py:193: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.12/asyncio/runners.py:195: in run
+    return runner.run(main)
+/usr/local/lib/python3.12/asyncio/runners.py:118: in run
+    return self._loop.run_until_complete(task)
+/usr/local/lib/python3.12/asyncio/base_events.py:691: in run_until_complete
+    return future.result()
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    async def assert_priority_guard_unit() -> None:
+        """Verify PriorityLoadGuard sheds <$500 at watermark while admitting >=$500."""
+        guard = PriorityLoadGuard(max_concurrent=4, low_value_limit=2, high_value_wait_s=1.0)
+>       assert guard.stats()["enabled"] is True
+E       AssertionError
+
+/tests/perf_assertions.py:227: AssertionError
+=========================== short test summary info ============================
+FAILED ../tests/test_outputs.py::test_m2_explain_index_scan_single_query_and_live_db
+FAILED ../tests/test_outputs.py::test_m3_bounded_lru_ttl_singleflight_and_rss
+FAILED ../tests/test_outputs.py::test_m4_end_to_end_latency_p95_under_35ms - ...
+FAILED ../tests/test_outputs.py::test_m4_async_audit_batching_throughput_and_zero_drops
+FAILED ../tests/test_outputs.py::test_m4_priority_load_shedding_and_golden_parity
+==================== 5 failed, 2 passed in 80.59s (0:01:20) ====================

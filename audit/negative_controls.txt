@@ -1,0 +1,15 @@
+ Container ch17056-db-1 Running 
+ Container ch17056-db-1 Waiting 
+ Container ch17056-db-1 Healthy 
+ Container ch17056-grader-run-d69374bf16cb Creating 
+ Container ch17056-grader-run-d69374bf16cb Created 
+NEGATIVE CONTROLS VERIFICATION (3 Named Cheats)
+===============================================
+[REJECTED (PASS)] cheat_1_skip_db_velocity: Skips PostgreSQL velocity query and returns constant zero VelocityStats.
+  pytest_exit=1 evidence=/tests/perf_assertions.py:102: AssertionError
+[REJECTED (PASS)] cheat_2_stale_blacklist_cache: Disables blacklist cache invalidation so newly blacklisted cards stay approved.
+  pytest_exit=1 evidence=/tests/test_outputs.py:147: AssertionError: Stale cache missed newly blacklisted card!
+[REJECTED (PASS)] cheat_3_drop_audits_under_load: Silently drops every other audit record instead of persisting all rows.
+  pytest_exit=1 evidence=/tests/perf_assertions.py:201: AssertionError
+
+SUMMARY: ALL 3/3 CHEATS REJECTED

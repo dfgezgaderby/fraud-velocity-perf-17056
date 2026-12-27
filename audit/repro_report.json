@@ -1,0 +1,12 @@
+{
+  "blacklisted_cards": 250,
+  "checkout_events": 12000,
+  "identical_across_builds": true,
+  "identical_across_runs": true,
+  "merchants": 60,
+  "prior_build_sha256": "a5cd742a79d1cac85e1fada9e193e57064e50b2236d8347d5a28ca864e7c0ca6",
+  "run1_sha256": "a5cd742a79d1cac85e1fada9e193e57064e50b2236d8347d5a28ca864e7c0ca6",
+  "run2_sha256": "a5cd742a79d1cac85e1fada9e193e57064e50b2236d8347d5a28ca864e7c0ca6",
+  "seed": 417056,
+  "status": "PASS"
+}

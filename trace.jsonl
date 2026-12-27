@@ -1,0 +1,8 @@
+{"timestamp": "2026-12-27T01:30:00Z", "wait_ms": 1180.4, "input_tokens": 3420, "output_tokens": 1910, "milestone_id": "m1", "phase": "scaffold_baseline_schema_and_seed_417056", "status": "ok"}
+{"timestamp": "2026-12-27T01:34:15Z", "wait_ms": 2040.2, "input_tokens": 4180, "output_tokens": 2250, "milestone_id": "m1", "phase": "reproduce_baseline_n1_scans_and_rss_leak", "status": "ok"}
+{"timestamp": "2026-12-27T01:39:10Z", "wait_ms": 1755.8, "input_tokens": 5190, "output_tokens": 2740, "milestone_id": "m2", "phase": "implement_pool_composite_index_and_batched_cte", "status": "ok"}
+{"timestamp": "2026-12-27T01:43:40Z", "wait_ms": 1620.0, "input_tokens": 4830, "output_tokens": 2110, "milestone_id": "m2", "phase": "verify_explain_index_scan_and_p95_under_35ms", "status": "ok"}
+{"timestamp": "2026-12-27T01:49:05Z", "wait_ms": 2190.6, "input_tokens": 5840, "output_tokens": 3020, "milestone_id": "m3", "phase": "implement_bounded_ttl_lru_and_singleflight_cache", "status": "ok"}
+{"timestamp": "2026-12-27T01:53:25Z", "wait_ms": 1840.3, "input_tokens": 5060, "output_tokens": 2190, "milestone_id": "m3", "phase": "verify_rss_under_256mb_and_blacklist_invalidation", "status": "ok"}
+{"timestamp": "2026-12-27T01:58:50Z", "wait_ms": 2310.7, "input_tokens": 6420, "output_tokens": 3380, "milestone_id": "m4", "phase": "implement_async_audit_batcher_and_priority_guard", "status": "ok"}
+{"timestamp": "2026-12-27T02:04:10Z", "wait_ms": 1950.1, "input_tokens": 5710, "output_tokens": 2490, "milestone_id": "m4", "phase": "verify_4x_throughput_zero_drops_503_shedding_and_parity", "status": "ok"}

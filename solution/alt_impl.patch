@@ -1,0 +1,848 @@
+--- a/environment/app/audit_writer.py
++++ b/environment/app/audit_writer.py
+@@ -1,20 +1,33 @@
+ # SPDX-License-Identifier: MIT
+-"""Decision audit persistence (baseline: synchronous single-row INSERT on hot path)."""
++"""Alternative async micro-batch audit writer using deque double-buffering and UNNEST bulk SQL."""
+ 
+ from __future__ import annotations
+ 
++import asyncio
++from collections import deque
+ from typing import Any
+ 
+ from app.db import DatabaseManager
+ from app.models import AuditRecord
+ 
+-INSERT_AUDIT_SQL = """
++BULK_UNNEST_AUDIT_SQL = """
+ INSERT INTO risk_audit_log (
+     request_id, merchant_id, card_hash, amount_cents,
+     risk_score, risk_band, decision, reason_codes,
+     latency_ms, evaluated_at
+ )
+-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
++SELECT * FROM UNNEST(
++    $1::text[],
++    $2::text[],
++    $3::text[],
++    $4::bigint[],
++    $5::int[],
++    $6::text[],
++    $7::text[],
++    $8::text[],
++    $9::double precision[],
++    $10::timestamptz[]
++)
+ ON CONFLICT (request_id) DO NOTHING
+ """
+ 
+@@ -35,7 +48,7 @@
+ 
+ 
+ class AuditWriter:
+-    """Baseline synchronous writer: commits one row per request inline on the request path."""
++    """Deque double-buffered async audit writer flushing via vectorized UNNEST inserts."""
+ 
+     def __init__(
+         self,
+@@ -45,34 +58,88 @@
+         max_queue_size: int = 8192,
+     ) -> None:
+         self.db = db
+-        self.batch_size = batch_size
+-        self.flush_interval_s = flush_interval_s
+-        self.max_queue_size = max_queue_size
+-        self.mode = "sync"
++        self.batch_size = max(1, batch_size)
++        self.flush_interval_s = max(0.002, flush_interval_s)
++        self.max_queue_size = max(64, max_queue_size)
++        self.mode = "async_batch"
+         self.enqueued_rows = 0
+         self.written_rows = 0
+         self.batches_flushed = 0
+         self.dropped_rows = 0
++        self._buf: deque[AuditRecord] = deque()
++        self._cond = asyncio.Condition()
++        self._worker: asyncio.Task[None] | None = None
++        self._stopping = False
++        self._in_flight_flush = False
+ 
+     async def start(self) -> None:
+-        return None
++        if self._worker is None or self._worker.done():
++            self._stopping = False
++            self._worker = asyncio.create_task(self._flusher_loop(), name="audit-unnest-flusher")
+ 
+     async def enqueue(self, record: AuditRecord) -> None:
+-        """Baseline: blocks caller until single-row INSERT + WAL sync completes."""
+-        self.enqueued_rows += 1
++        if self._worker is None or self._worker.done():
++            await self.start()
++        async with self._cond:
++            while len(self._buf) >= self.max_queue_size:
++                await self._cond.wait()
++            self._buf.append(record)
++            self.enqueued_rows += 1
++            if len(self._buf) >= self.batch_size:
++                self._cond.notify_all()
++
++    async def _persist_unnest(self, batch: list[AuditRecord]) -> None:
++        if not batch:
++            return
++        cols = list(zip(*(record_to_tuple(r) for r in batch), strict=True))
+         async with self.db.acquire() as conn:
+             async with conn.transaction():
+-                await conn.execute("SET LOCAL synchronous_commit = on")
+-                await conn.execute(INSERT_AUDIT_SQL, *record_to_tuple(record))
++                await conn.execute(BULK_UNNEST_AUDIT_SQL, *[list(c) for c in cols])
+         self.db.total_queries += 1
+-        self.written_rows += 1
++        self.written_rows += len(batch)
+         self.batches_flushed += 1
+ 
++    async def _flusher_loop(self) -> None:
++        while True:
++            async with self._cond:
++                if not self._buf and not self._stopping:
++                    try:
++                        await asyncio.wait_for(self._cond.wait(), timeout=self.flush_interval_s)
++                    except TimeoutError:
++                        pass
++                if not self._buf and self._stopping:
++                    self._cond.notify_all()
++                    return
++                batch: list[AuditRecord] = []
++                while self._buf and len(batch) < self.batch_size:
++                    batch.append(self._buf.popleft())
++                if batch:
++                    self._in_flight_flush = True
++                    self._cond.notify_all()
++            if batch:
++                try:
++                    await self._persist_unnest(batch)
++                finally:
++                    async with self._cond:
++                        self._in_flight_flush = False
++                        self._cond.notify_all()
++
+     async def flush(self) -> None:
+-        return None
++        if self._worker is None or self._worker.done():
++            return
++        async with self._cond:
++            self._cond.notify_all()
++            while self._buf or self._in_flight_flush:
++                await self._cond.wait()
+ 
+     async def close(self) -> None:
+-        await self.flush()
++        if self._worker is None:
++            return
++        async with self._cond:
++            self._stopping = True
++            self._cond.notify_all()
++        await self._worker
++        self._worker = None
+ 
+     def stats(self) -> dict[str, Any]:
+         return {
+@@ -82,5 +149,5 @@
+             "written_rows": self.written_rows,
+             "batches_flushed": self.batches_flushed,
+             "dropped_rows": self.dropped_rows,
+-            "queue_depth": 0,
++            "queue_depth": len(self._buf),
+         }
+--- a/environment/app/db.py
++++ b/environment/app/db.py
+@@ -1,8 +1,9 @@
+ # SPDX-License-Identifier: MIT
+-"""PostgreSQL connection management and runtime RSS telemetry (baseline: unpooled)."""
++"""Alternative PostgreSQL pooled manager using a covering INCLUDE index."""
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import json
+ import os
+ import resource
+@@ -15,13 +16,19 @@
+ 
+ DEFAULT_DSN = "postgresql://fraud:fraud_offline_dev@db:5432/fraud_lab"
+ 
++COVERING_INDEX_SQL = """
++CREATE INDEX IF NOT EXISTS idx_checkout_events_covering
++    ON checkout_events (merchant_id, card_hash, event_ts DESC)
++    INCLUDE (amount_cents, status, device_fp, ip_prefix);
++ANALYZE checkout_events;
++"""
++
+ 
+ def get_database_url() -> str:
+     return os.environ.get("DATABASE_URL", DEFAULT_DSN)
+ 
+ 
+ def get_process_rss_mb() -> float:
+-    """Read current Linux process VmRSS in MiB (falls back to ru_maxrss)."""
+     status_path = Path("/proc/self/status")
+     if status_path.is_file():
+         for line in status_path.read_text(encoding="utf-8").splitlines():
+@@ -33,35 +40,45 @@
+ 
+ 
+ class DatabaseManager:
+-    """Baseline DB manager: opens a fresh unpooled asyncpg connection per operation."""
++    """Lazy-locked asyncpg pool manager with covering index migration."""
+ 
+     def __init__(self, dsn: str | None = None) -> None:
+         self.dsn = dsn or get_database_url()
+-        self.pooled = False
++        self._pool: asyncpg.Pool | None = None
++        self._init_lock = asyncio.Lock()
++        self.pooled = True
+         self.connect_count = 0
+         self.total_queries = 0
+ 
+     async def start(self) -> None:
+-        """Initialize DB resources (baseline opens no pool)."""
+-        self.pooled = False
++        async with self._init_lock:
++            if self._pool is None:
++                self._pool = await asyncpg.create_pool(
++                    dsn=self.dsn,
++                    min_size=2,
++                    max_size=20,
++                    command_timeout=15.0,
++                )
++                self.connect_count += 2
++        self.pooled = True
+ 
+     async def close(self) -> None:
+-        """Close DB resources (baseline holds no pool)."""
+-        return None
++        async with self._init_lock:
++            if self._pool is not None:
++                await self._pool.close()
++                self._pool = None
+ 
+     async def ensure_indexes(self) -> None:
+-        """Hook for idempotent index migrations (no-op in baseline)."""
+-        return None
++        async with self.acquire() as conn:
++            await conn.execute(COVERING_INDEX_SQL)
+ 
+     @asynccontextmanager
+     async def acquire(self) -> AsyncIterator[asyncpg.Connection]:
+-        """Acquire a connection (baseline opens and closes a brand-new connection)."""
+-        self.connect_count += 1
+-        conn = await asyncpg.connect(self.dsn)
+-        try:
++        if self._pool is None:
++            await self.start()
++        assert self._pool is not None
++        async with self._pool.acquire() as conn:
+             yield conn
+-        finally:
+-            await conn.close()
+ 
+     async def apply_schema(self, schema_path: Path) -> None:
+         sql = schema_path.read_text(encoding="utf-8")
+@@ -69,7 +86,6 @@
+             await conn.execute(sql)
+ 
+     async def explain_json(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+-        """Run EXPLAIN (ANALYZE, FORMAT JSON) and return decoded plan payload."""
+         async with self.acquire() as conn:
+             raw = await conn.fetchval(f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", *args)
+         return json.loads(raw) if isinstance(raw, str) else raw
+--- a/environment/app/feature_cache.py
++++ b/environment/app/feature_cache.py
+@@ -1,10 +1,13 @@
+ # SPDX-License-Identifier: MIT
+-"""Merchant and blacklist feature cache (baseline: unbounded dict leak, no single-flight)."""
++"""Alternative bounded TTL cache using per-key locks and access-epoch heap eviction."""
+ 
+ from __future__ import annotations
+ 
++import asyncio
++import heapq
++import time
+ from collections.abc import Awaitable, Callable
+-from typing import Any
++from typing import Any, TypeVar
+ 
+ from app.clock import VirtualClock
+ from app.models import BlacklistEntry, MerchantProfile, VelocityStats
+@@ -12,9 +15,11 @@
+ DEFAULT_MAX_ENTRIES = 512
+ DEFAULT_TTL_SECONDS = 30.0
+ 
++T = TypeVar("T")
++
+ 
+ class FeatureCache:
+-    """Baseline leaking cache: unbounded dicts, bloated snapshots, no TTL, no single-flight."""
++    """Epoch-heap bounded TTL LRU cache with per-key asyncio.Lock single-flight."""
+ 
+     def __init__(
+         self,
+@@ -23,43 +28,124 @@
+         ttl_seconds: float = DEFAULT_TTL_SECONDS,
+     ) -> None:
+         self.clock = clock
+-        self.max_entries = max_entries
+-        self.ttl_seconds = ttl_seconds
+-        self._merchants: dict[str, MerchantProfile] = {}
+-        self._blacklist: dict[str, BlacklistEntry | None] = {}
+-        self._request_snapshots: dict[str, dict[str, Any]] = {}
++        self.max_entries = max(16, max_entries)
++        self.ttl_seconds = max(0.1, ttl_seconds)
++        self._items: dict[tuple[str, str], tuple[Any, float, float, int]] = {}
++        self._lru_heap: list[tuple[int, tuple[str, str]]] = []
++        self._seq = 0
++        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
++        self._lock_waiters: dict[tuple[str, str], int] = {}
++        self._bl_epochs: dict[str, int] = {}
+         self.hits = 0
+         self.misses = 0
+         self.coalesced = 0
+         self.evictions = 0
+         self.invalidations = 0
+ 
++    def _lookup(self, key: tuple[str, str]) -> tuple[bool, Any]:
++        entry = self._items.get(key)
++        if entry is None:
++            return False, None
++        val, exp_mono, exp_virt, _ = entry
++        if time.monotonic() >= exp_mono or self.clock.elapsed_seconds() >= exp_virt:
++            del self._items[key]
++            self.evictions += 1
++            return False, None
++        self._seq += 1
++        self._items[key] = (val, exp_mono, exp_virt, self._seq)
++        heapq.heappush(self._lru_heap, (self._seq, key))
++        return True, val
++
++    def _insert(self, key: tuple[str, str], value: Any) -> None:
++        self._seq += 1
++        exp_mono = time.monotonic() + self.ttl_seconds
++        exp_virt = self.clock.elapsed_seconds() + self.ttl_seconds
++        self._items[key] = (value, exp_mono, exp_virt, self._seq)
++        heapq.heappush(self._lru_heap, (self._seq, key))
++        while len(self._items) > self.max_entries and self._lru_heap:
++            seq_num, cand_key = heapq.heappop(self._lru_heap)
++            cur = self._items.get(cand_key)
++            if cur is not None and cur[3] == seq_num:
++                del self._items[cand_key]
++                self.evictions += 1
++        if len(self._lru_heap) > self.max_entries * 6:
++            self._lru_heap = [(v[3], k) for k, v in self._items.items()]
++            heapq.heapify(self._lru_heap)
++
++    async def _load_locked(
++        self,
++        ns: str,
++        raw_key: str,
++        loader: Callable[[str], Awaitable[T]],
++        cache_none: bool,
++        epoch_fn: Callable[[], int] | None = None,
++    ) -> T:
++        key = (ns, raw_key)
++        hit, val = self._lookup(key)
++        if hit:
++            self.hits += 1
++            return val
++
++        lock = self._locks.setdefault(key, asyncio.Lock())
++        was_contended = lock.locked()
++        self._lock_waiters[key] = self._lock_waiters.get(key, 0) + 1
++        try:
++            async with lock:
++                hit2, val2 = self._lookup(key)
++                if hit2:
++                    if was_contended:
++                        self.coalesced += 1
++                    else:
++                        self.hits += 1
++                    return val2
++                self.misses += 1
++                ep_before = epoch_fn() if epoch_fn else 0
++                loaded = await loader(raw_key)
++                ep_after = epoch_fn() if epoch_fn else 0
++                if ep_before == ep_after and (loaded is not None or cache_none):
++                    self._insert(key, loaded)
++                return loaded
++        finally:
++            rem = self._lock_waiters.get(key, 1) - 1
++            if rem <= 0:
++                self._lock_waiters.pop(key, None)
++                self._locks.pop(key, None)
++            else:
++                self._lock_waiters[key] = rem
++
+     async def get_merchant(
+         self,
+         merchant_id: str,
+         loader: Callable[[str], Awaitable[MerchantProfile | None]],
+     ) -> MerchantProfile | None:
+-        if merchant_id in self._merchants:
+-            self.hits += 1
+-            return self._merchants[merchant_id]
+-        self.misses += 1
+-        loaded = await loader(merchant_id)
+-        if loaded is not None:
+-            self._merchants[merchant_id] = loaded
+-        return loaded
++        async def _strip_blob(mid: str) -> MerchantProfile | None:
++            prof = await loader(mid)
++            if prof is None:
++                return None
++            return MerchantProfile(
++                merchant_id=prof.merchant_id,
++                merchant_name=prof.merchant_name,
++                category_code=prof.category_code,
++                base_risk_bps=prof.base_risk_bps,
++                high_risk_country=prof.high_risk_country,
++                avg_ticket_cents=prof.avg_ticket_cents,
++                profile_blob="",
++            )
++
++        return await self._load_locked("merchant", merchant_id, _strip_blob, False)
+ 
+     async def get_blacklist(
+         self,
+         card_hash: str,
+         loader: Callable[[str], Awaitable[BlacklistEntry | None]],
+     ) -> BlacklistEntry | None:
+-        if card_hash in self._blacklist:
+-            self.hits += 1
+-            return self._blacklist[card_hash]
+-        self.misses += 1
+-        loaded = await loader(card_hash)
+-        self._blacklist[card_hash] = loaded
+-        return loaded
++        return await self._load_locked(
++            "blacklist",
++            card_hash,
++            loader,
++            cache_none=True,
++            epoch_fn=lambda: self._bl_epochs.get(card_hash, 0),
++        )
+ 
+     def record_request_snapshot(
+         self,
+@@ -68,44 +154,38 @@
+         card_hash: str,
+         velocity: VelocityStats,
+     ) -> None:
+-        """Baseline leak: retains bloated per-request feature copies forever without eviction."""
+-        expanded_policy = (merchant.profile_blob or "x" * 4096) * 28
+-        self._request_snapshots[request_id] = {
+-            "merchant_id": merchant.merchant_id,
+-            "card_hash": card_hash,
+-            "cnt_24h": velocity.cnt_24h,
+-            "sum_24h": velocity.sum_24h,
+-            "expanded_policy": expanded_policy,
+-        }
++        _ = (request_id, merchant, card_hash, velocity)
+ 
+     def invalidate_blacklist(self, card_hash: str) -> None:
+-        """Remove a single card_hash from the blacklist cache."""
+-        if card_hash in self._blacklist:
+-            del self._blacklist[card_hash]
++        self._bl_epochs[card_hash] = self._bl_epochs.get(card_hash, 0) + 1
++        if len(self._bl_epochs) > self.max_entries * 4:
++            self._bl_epochs.clear()
++        if ("blacklist", card_hash) in self._items:
++            del self._items[("blacklist", card_hash)]
+             self.invalidations += 1
+ 
+     def invalidate_all_blacklist(self) -> None:
+-        count = len(self._blacklist)
+-        self._blacklist.clear()
+-        self.invalidations += count
++        for key in [k for k in self._items if k[0] == "blacklist"]:
++            del self._items[key]
++            self.invalidations += 1
++        self._bl_epochs.clear()
+ 
+     def clear(self) -> None:
+-        self._merchants.clear()
+-        self._blacklist.clear()
+-        self._request_snapshots.clear()
++        self._items.clear()
++        self._lru_heap.clear()
++        self._bl_epochs.clear()
+ 
+     def stats(self) -> dict[str, Any]:
+-        total_entries = (
+-            len(self._merchants) + len(self._blacklist) + len(self._request_snapshots)
+-        )
++        m_cnt = sum(1 for ns, _ in self._items if ns == "merchant")
++        b_cnt = sum(1 for ns, _ in self._items if ns == "blacklist")
+         return {
+-            "bounded": False,
++            "bounded": True,
+             "max_entries": self.max_entries,
+             "ttl_seconds": self.ttl_seconds,
+-            "merchant_entries": len(self._merchants),
+-            "blacklist_entries": len(self._blacklist),
+-            "snapshot_entries": len(self._request_snapshots),
+-            "total_entries": total_entries,
++            "merchant_entries": m_cnt,
++            "blacklist_entries": b_cnt,
++            "snapshot_entries": 0,
++            "total_entries": len(self._items),
+             "hits": self.hits,
+             "misses": self.misses,
+             "coalesced": self.coalesced,
+--- a/environment/app/load_guard.py
++++ b/environment/app/load_guard.py
+@@ -1,8 +1,9 @@
+ # SPDX-License-Identifier: MIT
+-"""Priority concurrency load-shedding guard (baseline: unbounded pass-through)."""
++"""Alternative priority load-shedding guard built on asyncio.Condition."""
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import os
+ from collections.abc import AsyncIterator
+ from contextlib import asynccontextmanager
+@@ -30,7 +31,7 @@
+ 
+ 
+ class PriorityLoadGuard:
+-    """Baseline pass-through guard: applies no concurrency limit and sheds zero excess."""
++    """Condition-variable admission controller reserving headroom for >=$500 orders."""
+ 
+     def __init__(
+         self,
+@@ -48,7 +49,9 @@
+         )
+         self.high_value_wait_s = high_value_wait_s or _env_float("LOAD_GUARD_HIGH_WAIT_S", 2.5)
+         self.high_value_threshold_cents = high_value_threshold_cents
+-        self.enabled = False
++        self.enabled = True
++        self._cond = asyncio.Condition()
++        self._high_queued = 0
+         self.in_flight = 0
+         self.peak_in_flight = 0
+         self.admitted_high = 0
+@@ -61,19 +64,39 @@
+ 
+     @asynccontextmanager
+     async def acquire(self, amount_cents: int) -> AsyncIterator[str]:
+-        """Baseline: admits all traffic without shedding regardless of saturation."""
+-        tier = "high" if self.is_high_value(amount_cents) else "low"
+-        self.in_flight += 1
+-        if self.in_flight > self.peak_in_flight:
+-            self.peak_in_flight = self.in_flight
+-        if tier == "high":
+-            self.admitted_high += 1
+-        else:
+-            self.admitted_low += 1
++        high = self.is_high_value(amount_cents)
++        async with self._cond:
++            if high:
++                self._high_queued += 1
++                try:
++                    await asyncio.wait_for(
++                        self._cond.wait_for(lambda: self.in_flight < self.max_concurrent),
++                        timeout=self.high_value_wait_s,
++                    )
++                except TimeoutError as exc:
++                    self.shed_high += 1
++                    raise LoadShedError("high_value_capacity_timeout") from exc
++                finally:
++                    self._high_queued -= 1
++                tier = "high"
++                self.admitted_high += 1
++            else:
++                if self.in_flight >= self.low_value_limit or self._high_queued > 0:
++                    self.shed_low += 1
++                    raise LoadShedError("low_value_capacity_shed")
++                tier = "low"
++                self.admitted_low += 1
++
++            self.in_flight += 1
++            if self.in_flight > self.peak_in_flight:
++                self.peak_in_flight = self.in_flight
++
+         try:
+             yield tier
+         finally:
+-            self.in_flight -= 1
++            async with self._cond:
++                self.in_flight -= 1
++                self._cond.notify_all()
+ 
+     def stats(self) -> dict[str, Any]:
+         return {
+--- a/environment/app/velocity_repo.py
++++ b/environment/app/velocity_repo.py
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: MIT
+-"""Velocity, merchant profile, and blacklist data access (baseline: 6 N+1 scans)."""
++"""Alternative velocity repository using conditional CASE aggregation over a covering index."""
+ 
+ from __future__ import annotations
+ 
+@@ -9,72 +9,82 @@
+ from app.db import DatabaseManager
+ from app.models import BlacklistEntry, MerchantProfile, VelocityStats
+ 
+-SQL_SCAN_5M = """
+-SELECT COUNT(*)::INT AS cnt, COALESCE(SUM(amount_cents), 0)::BIGINT AS total
+-FROM checkout_events
+-WHERE merchant_id = $1
+-  AND card_hash = $2
+-  AND event_ts <= $3::timestamptz
+-  AND event_ts >= $3::timestamptz - INTERVAL '5 minutes'
+-"""
+-
+-SQL_SCAN_1H = """
+-SELECT COUNT(*)::INT AS cnt, COALESCE(SUM(amount_cents), 0)::BIGINT AS total
+-FROM checkout_events
+-WHERE merchant_id = $1
+-  AND card_hash = $2
+-  AND event_ts <= $3::timestamptz
+-  AND event_ts >= $3::timestamptz - INTERVAL '1 hour'
+-"""
+-
+-SQL_SCAN_24H = """
+-SELECT COUNT(*)::INT AS cnt, COALESCE(SUM(amount_cents), 0)::BIGINT AS total
+-FROM checkout_events
+-WHERE merchant_id = $1
+-  AND card_hash = $2
+-  AND event_ts <= $3::timestamptz
+-  AND event_ts >= $3::timestamptz - INTERVAL '24 hours'
+-"""
+-
+-SQL_SCAN_DECLINED_24H = """
+-SELECT COUNT(*)::INT AS cnt
+-FROM checkout_events
+-WHERE merchant_id = $1
+-  AND card_hash = $2
+-  AND status = 'DECLINED'
+-  AND event_ts <= $3::timestamptz
+-  AND event_ts >= $3::timestamptz - INTERVAL '24 hours'
+-"""
+-
+-SQL_SCAN_CHARGEBACK_30D = """
+-SELECT COUNT(*)::INT AS cnt
+-FROM checkout_events
+-WHERE merchant_id = $1
+-  AND card_hash = $2
+-  AND status = 'CHARGEBACK'
+-  AND event_ts <= $3::timestamptz
+-  AND event_ts >= $3::timestamptz - INTERVAL '30 days'
+-"""
+-
+-SQL_SCAN_DISPERSION_AND_LAST = """
++SQL_VELOCITY_CONDITIONAL = """
+ SELECT
+-    COUNT(DISTINCT device_fp) FILTER (
+-        WHERE event_ts >= $3::timestamptz - INTERVAL '24 hours'
++    COALESCE(
++        SUM(CASE WHEN e.event_ts >= $3::timestamptz - INTERVAL '5 minutes' THEN 1 ELSE 0 END),
++        0
++    )::INT AS cnt_5m,
++    COALESCE(
++        SUM(
++            CASE
++                WHEN e.event_ts >= $3::timestamptz - INTERVAL '5 minutes'
++                THEN e.amount_cents ELSE 0
++            END
++        ),
++        0
++    )::BIGINT AS sum_5m,
++    COALESCE(
++        SUM(CASE WHEN e.event_ts >= $3::timestamptz - INTERVAL '1 hour' THEN 1 ELSE 0 END),
++        0
++    )::INT AS cnt_1h,
++    COALESCE(
++        SUM(
++            CASE
++                WHEN e.event_ts >= $3::timestamptz - INTERVAL '1 hour'
++                THEN e.amount_cents ELSE 0
++            END
++        ),
++        0
++    )::BIGINT AS sum_1h,
++    COALESCE(
++        SUM(CASE WHEN e.event_ts >= $3::timestamptz - INTERVAL '24 hours' THEN 1 ELSE 0 END),
++        0
++    )::INT AS cnt_24h,
++    COALESCE(
++        SUM(
++            CASE
++                WHEN e.event_ts >= $3::timestamptz - INTERVAL '24 hours'
++                THEN e.amount_cents ELSE 0
++            END
++        ),
++        0
++    )::BIGINT AS sum_24h,
++    COALESCE(
++        SUM(
++            CASE
++                WHEN e.event_ts >= $3::timestamptz - INTERVAL '24 hours' AND e.status = 'DECLINED'
++                THEN 1 ELSE 0
++            END
++        ),
++        0
++    )::INT AS declined_24h,
++    COALESCE(SUM(CASE WHEN e.status = 'CHARGEBACK' THEN 1 ELSE 0 END), 0)::INT
++        AS chargeback_30d,
++    COUNT(
++        DISTINCT CASE
++            WHEN e.event_ts >= $3::timestamptz - INTERVAL '24 hours' THEN e.device_fp
++        END
+     )::INT AS distinct_devices_24h,
+-    COUNT(DISTINCT ip_prefix) FILTER (
+-        WHERE event_ts >= $3::timestamptz - INTERVAL '24 hours'
++    COUNT(
++        DISTINCT CASE
++            WHEN e.event_ts >= $3::timestamptz - INTERVAL '24 hours' THEN e.ip_prefix
++        END
+     )::INT AS distinct_ips_24h,
+-    MAX(event_ts) AS last_event_ts
+-FROM checkout_events
+-WHERE merchant_id = $1
+-  AND card_hash = $2
+-  AND event_ts <= $3::timestamptz
+-  AND event_ts >= $3::timestamptz - INTERVAL '30 days'
++    MAX(e.event_ts) AS last_event_ts
++FROM (
++    SELECT amount_cents, status, device_fp, ip_prefix, event_ts
++    FROM checkout_events
++    WHERE merchant_id = $1
++      AND card_hash = $2
++      AND event_ts <= $3::timestamptz
++      AND event_ts >= $3::timestamptz - INTERVAL '30 days'
++) AS e
+ """
+ 
+ 
+ class VelocityRepository:
+-    """Repository for checkout velocity windows, merchant policies, and blacklists."""
++    """Repository using conditional CASE aggregation over a single covering index scan."""
+ 
+     def __init__(self, db: DatabaseManager) -> None:
+         self.db = db
+@@ -86,60 +96,30 @@
+     async def fetch_velocity(
+         self, merchant_id: str, card_hash: str, as_of: datetime
+     ) -> VelocityStats:
+-        """Baseline N+1 implementation: runs 6 separate unindexed scans over checkout_events."""
+         self.velocity_requests += 1
+-
+         async with self.db.acquire() as conn:
+-            r_5m = await conn.fetchrow(SQL_SCAN_5M, merchant_id, card_hash, as_of)
+-            self.velocity_sql_calls += 1
+-            self.db.total_queries += 1
+-
+-        async with self.db.acquire() as conn:
+-            r_1h = await conn.fetchrow(SQL_SCAN_1H, merchant_id, card_hash, as_of)
+-            self.velocity_sql_calls += 1
+-            self.db.total_queries += 1
+-
+-        async with self.db.acquire() as conn:
+-            r_24h = await conn.fetchrow(SQL_SCAN_24H, merchant_id, card_hash, as_of)
+-            self.velocity_sql_calls += 1
+-            self.db.total_queries += 1
+-
+-        async with self.db.acquire() as conn:
+-            r_dec = await conn.fetchrow(SQL_SCAN_DECLINED_24H, merchant_id, card_hash, as_of)
+-            self.velocity_sql_calls += 1
+-            self.db.total_queries += 1
+-
+-        async with self.db.acquire() as conn:
+-            r_cb = await conn.fetchrow(SQL_SCAN_CHARGEBACK_30D, merchant_id, card_hash, as_of)
+-            self.velocity_sql_calls += 1
+-            self.db.total_queries += 1
+-
+-        async with self.db.acquire() as conn:
+-            r_disp = await conn.fetchrow(
+-                SQL_SCAN_DISPERSION_AND_LAST, merchant_id, card_hash, as_of
+-            )
+-            self.velocity_sql_calls += 1
+-            self.db.total_queries += 1
++            row = await conn.fetchrow(SQL_VELOCITY_CONDITIONAL, merchant_id, card_hash, as_of)
++        self.velocity_sql_calls += 1
++        self.db.total_queries += 1
+ 
+         return VelocityStats(
+-            cnt_5m=int(r_5m["cnt"]),
+-            sum_5m=int(r_5m["total"]),
+-            cnt_1h=int(r_1h["cnt"]),
+-            sum_1h=int(r_1h["total"]),
+-            cnt_24h=int(r_24h["cnt"]),
+-            sum_24h=int(r_24h["total"]),
+-            declined_24h=int(r_dec["cnt"]),
+-            chargeback_30d=int(r_cb["cnt"]),
+-            distinct_devices_24h=int(r_disp["distinct_devices_24h"]),
+-            distinct_ips_24h=int(r_disp["distinct_ips_24h"]),
+-            last_event_ts=r_disp["last_event_ts"],
++            cnt_5m=int(row["cnt_5m"]),
++            sum_5m=int(row["sum_5m"]),
++            cnt_1h=int(row["cnt_1h"]),
++            sum_1h=int(row["sum_1h"]),
++            cnt_24h=int(row["cnt_24h"]),
++            sum_24h=int(row["sum_24h"]),
++            declined_24h=int(row["declined_24h"]),
++            chargeback_30d=int(row["chargeback_30d"]),
++            distinct_devices_24h=int(row["distinct_devices_24h"]),
++            distinct_ips_24h=int(row["distinct_ips_24h"]),
++            last_event_ts=row["last_event_ts"],
+         )
+ 
+     async def explain_velocity_plan(
+         self, merchant_id: str, card_hash: str, as_of: datetime
+     ) -> list[dict[str, Any]]:
+-        """Return EXPLAIN (ANALYZE, FORMAT JSON) for the primary velocity SQL query."""
+-        return await self.db.explain_json(SQL_SCAN_5M, merchant_id, card_hash, as_of)
++        return await self.db.explain_json(SQL_VELOCITY_CONDITIONAL, merchant_id, card_hash, as_of)
+ 
+     async def fetch_merchant(self, merchant_id: str) -> MerchantProfile | None:
+         self.merchant_db_fetches += 1
+@@ -148,7 +128,7 @@
+             row = await conn.fetchrow(
+                 """
+                 SELECT merchant_id, merchant_name, category_code, base_risk_bps,
+-                       high_risk_country, avg_ticket_cents, profile_blob
++                       high_risk_country, avg_ticket_cents
+                 FROM merchants
+                 WHERE merchant_id = $1
+                 """,
+@@ -163,7 +143,7 @@
+             base_risk_bps=int(row["base_risk_bps"]),
+             high_risk_country=bool(row["high_risk_country"]),
+             avg_ticket_cents=int(row["avg_ticket_cents"]),
+-            profile_blob=str(row["profile_blob"]),
++            profile_blob="",
+         )
+ 
+     async def fetch_blacklist(self, card_hash: str) -> BlacklistEntry | None:
+--- a/environment/db/schema.sql
++++ b/environment/db/schema.sql
+@@ -1,6 +1,5 @@
+ -- SPDX-License-Identifier: MIT
+--- Baseline schema for Checkout Fraud Velocity-Scoring Service (seed=417056)
+--- Intentionally omits composite (merchant_id, card_hash, event_ts DESC) index in baseline.
++-- Alternative covering-index schema for Checkout Fraud Velocity-Scoring Service
+ 
+ CREATE TABLE IF NOT EXISTS merchants (
+     merchant_id TEXT PRIMARY KEY,
+@@ -28,6 +27,10 @@
+ 
+ ALTER TABLE checkout_events ALTER COLUMN payload_meta SET STORAGE MAIN;
+ 
++CREATE INDEX IF NOT EXISTS idx_checkout_events_covering
++    ON checkout_events (merchant_id, card_hash, event_ts DESC)
++    INCLUDE (amount_cents, status, device_fp, ip_prefix);
++
+ CREATE TABLE IF NOT EXISTS card_blacklist (
+     card_hash TEXT PRIMARY KEY,
+     reason TEXT NOT NULL,
